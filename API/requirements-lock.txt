@@ -14,7 +14,7 @@ decorator==5.3.1
 easydict==1.13
 executing==2.2.1
 fastapi==0.141.1
-filelock==4.0.6
+filelock==4.3.0
 fonttools==4.66.0
 fsspec==2026.9.0
 h11==0.16.0
