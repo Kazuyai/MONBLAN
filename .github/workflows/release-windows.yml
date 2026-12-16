@@ -25,6 +25,7 @@ jobs:
         with:
           python-version: '3.11'
 
+      - run: python -m pip install -r API/requirements-test.txt
       - run: yarn install --frozen-lockfile
       - run: yarn lint
       - run: yarn test
