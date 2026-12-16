@@ -67,6 +67,9 @@ MIN_MOVEMENT_ANALYSIS_FRAMES = 5
 ALPHAPOSE_CACHE_ROOT = os.path.join(tempfile.gettempdir(), "monblan-alphapose-cache")
 MOTIONBERT_CACHE_ROOT = os.path.join(tempfile.gettempdir(), "monblan-motionbert-cache")
 SIMILARITY_CACHE_ROOT = os.path.join(tempfile.gettempdir(), "monblan-similarity-cache")
+MOTIONBERT_FRAME_ALIGNMENT_SCHEMA_VERSION = 2
+SIMILARITY_CACHE_SCHEMA_VERSION = 2
+MOTIONBERT_FRAME_MAP_FILENAME = "X3D-frame-map.json"
 _ALPHAPOSE_CACHE_LOCK = threading.Lock()
 _ALPHAPOSE_CACHE_LOCKS: dict[str, threading.Lock] = {}
 _MOTIONBERT_CACHE_LOCK = threading.Lock()
@@ -174,6 +177,7 @@ def _get_motionbert_cache_key(
     )
     payload = "|".join(
         [
+            f"frame-alignment-v{MOTIONBERT_FRAME_ALIGNMENT_SCHEMA_VERSION}",
             _get_alphapose_cache_key(video_file_path),
             range_key,
             str(focus),
@@ -202,7 +206,7 @@ def _get_similarity_cache_key(
 ) -> str:
     detector_path = os.path.join(DETECT_MOVEMENT_DIR, "similarity_detection.py")
     payload = {
-        "schemaVersion": 1,
+        "schemaVersion": SIMILARITY_CACHE_SCHEMA_VERSION,
         "poseDigest": _file_content_digest(pose_file_path),
         "detectorState": _file_state_signature(detector_path),
         "humanId": human_id,
@@ -230,6 +234,101 @@ def _is_valid_motionbert_result(file_path: str) -> bool:
         return result.size > 0
     except (OSError, ValueError, EOFError):
         return False
+
+
+def _get_video_frame_count(video_file_path: str) -> int:
+    capture = cv2.VideoCapture(video_file_path)
+    if not capture.isOpened():
+        raise RuntimeError(f"Could not open video file: {video_file_path}")
+    try:
+        frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+    finally:
+        capture.release()
+    if frame_count <= 0:
+        raise RuntimeError(f"Could not read video frame count: {video_file_path}")
+    return frame_count
+
+
+def _parse_alphapose_frame_index(image_id: object) -> int:
+    try:
+        frame_index = int(str(image_id).split(".")[0])
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Invalid AlphaPose image_id: {image_id}") from error
+    if frame_index < 0:
+        raise ValueError(f"AlphaPose image_id must be zero or greater: {image_id}")
+    return frame_index
+
+
+def _motionbert_source_frame_indices(alphapose_results_path: str, focus: str) -> list[int]:
+    with open(alphapose_results_path, "r", encoding="utf-8") as file:
+        results = json.load(file)
+
+    focus_id = int(focus)
+    source_frame_indices: list[int] = []
+    seen_frame_indices: set[int] = set()
+    for item in results:
+        try:
+            person_id = int(item.get("idx", 1))
+        except (TypeError, ValueError):
+            continue
+        if person_id != focus_id:
+            continue
+        frame_index = _parse_alphapose_frame_index(item.get("image_id"))
+        if frame_index not in seen_frame_indices:
+            source_frame_indices.append(frame_index)
+            seen_frame_indices.add(frame_index)
+    return source_frame_indices
+
+
+def align_motionbert_result_to_video_frames(
+    result_path: str,
+    video_file_path: str,
+    alphapose_results_path: str,
+    focus: str,
+    metadata_path: str | None = None,
+) -> dict:
+    """Expand compact MotionBERT rows so each row matches its video frame."""
+    poses = np.load(result_path, allow_pickle=False)
+    if poses.ndim != 3 or poses.shape[1:] != (17, 3):
+        raise RuntimeError(f"Unexpected MotionBERT output shape: {poses.shape}")
+
+    frame_count = _get_video_frame_count(video_file_path)
+    source_frame_indices = _motionbert_source_frame_indices(alphapose_results_path, focus)
+    if poses.shape[0] == frame_count:
+        valid_frame_indices = [
+            index + ANNOTATION_FRAME_INDEX_BASE
+            for index, pose in enumerate(poses)
+            if not np.isnan(pose).any()
+        ]
+        valid_frames = valid_frame_indices
+    else:
+        if poses.shape[0] != len(source_frame_indices):
+            raise RuntimeError(
+                "MotionBERT rows do not match the focused AlphaPose detections: "
+                f"rows={poses.shape[0]}, detections={len(source_frame_indices)}"
+            )
+        if any(frame_index >= frame_count for frame_index in source_frame_indices):
+            raise RuntimeError("AlphaPose results contain a frame outside the video")
+
+        aligned = np.full((frame_count, 17, 3), np.nan, dtype=poses.dtype)
+        for row_index, frame_index in enumerate(source_frame_indices):
+            aligned[frame_index] = poses[row_index]
+        np.save(result_path, aligned, allow_pickle=False)
+        valid_frames = [frame_index + ANNOTATION_FRAME_INDEX_BASE for frame_index in source_frame_indices]
+
+    metadata = {
+        "schemaVersion": MOTIONBERT_FRAME_ALIGNMENT_SCHEMA_VERSION,
+        "videoFrameCount": frame_count,
+        "poseFrameCount": len(valid_frames),
+        "validFrames": valid_frames,
+        "missingFrameCount": frame_count - len(valid_frames),
+        "missingFramePolicy": "reject-template-and-candidate-intervals",
+    }
+    if metadata_path is None:
+        metadata_path = os.path.join(os.path.dirname(result_path), MOTIONBERT_FRAME_MAP_FILENAME)
+    with open(metadata_path, "w", encoding="utf-8") as file:
+        json.dump(metadata, file, ensure_ascii=False, indent=2)
+    return metadata
 
 
 def get_cached_alphapose_results(video_file_path: str) -> tuple[str, bool]:
@@ -527,7 +626,7 @@ def run_alphapose(video_file_path: str, job_dir: str) -> subprocess.CompletedPro
 def run_motionbert(video_file_path: str, json_path: str, job_dir: str, focus: str) -> subprocess.CompletedProcess:
     """MotionBERTで指定人物の3D姿勢推定を実行し、X3D.npy を job_dir に出力する。"""
     runner_path = os.path.join(os.path.dirname(__file__), "motionbert_runner.py")
-    return _run_subprocess(
+    result = _run_subprocess(
         [
             sys.executable,
             runner_path,
@@ -547,6 +646,13 @@ def run_motionbert(video_file_path: str, json_path: str, job_dir: str, focus: st
         job_dir=job_dir,
         step_name="motionbert",
     )
+    align_motionbert_result_to_video_frames(
+        os.path.join(job_dir, "X3D.npy"),
+        video_file_path,
+        json_path,
+        focus,
+    )
+    return result
 
 
 def get_cached_motionbert_results(
@@ -566,11 +672,14 @@ def get_cached_motionbert_results(
     )
     cache_dir = os.path.join(MOTIONBERT_CACHE_ROOT, cache_key)
     cache_path = os.path.join(cache_dir, "X3D.npy")
+    cache_metadata_path = os.path.join(cache_dir, MOTIONBERT_FRAME_MAP_FILENAME)
     job_result_path = os.path.join(job_dir, "X3D.npy")
+    job_metadata_path = os.path.join(job_dir, MOTIONBERT_FRAME_MAP_FILENAME)
 
     with _get_motionbert_cache_lock(cache_key):
-        if _is_valid_motionbert_result(cache_path):
+        if _is_valid_motionbert_result(cache_path) and os.path.isfile(cache_metadata_path):
             shutil.copy2(cache_path, job_result_path)
+            shutil.copy2(cache_metadata_path, job_metadata_path)
             logger.info("Reusing MotionBERT cache: %s", cache_dir)
             return job_result_path, True
 
@@ -588,14 +697,21 @@ def get_cached_motionbert_results(
 
         os.makedirs(cache_dir, exist_ok=True)
         temporary_cache_path = os.path.join(cache_dir, f"X3D-{uuid.uuid4().hex}.tmp")
+        temporary_metadata_path = os.path.join(
+            cache_dir, f"X3D-frame-map-{uuid.uuid4().hex}.tmp"
+        )
         try:
             shutil.copy2(job_result_path, temporary_cache_path)
+            shutil.copy2(job_metadata_path, temporary_metadata_path)
             if not _is_valid_motionbert_result(temporary_cache_path):
                 raise RuntimeError("MotionBERT cache could not be created correctly")
             os.replace(temporary_cache_path, cache_path)
+            os.replace(temporary_metadata_path, cache_metadata_path)
         finally:
             if os.path.exists(temporary_cache_path):
                 os.remove(temporary_cache_path)
+            if os.path.exists(temporary_metadata_path):
+                os.remove(temporary_metadata_path)
 
         return job_result_path, False
 
@@ -806,6 +922,7 @@ def run_similarity_detection(
             "minDurationRatio": min_duration_ratio,
             "maxDurationRatio": max_duration_ratio,
             "sensitivity": sensitivity,
+            "poseFrameCoverage": result["params"]["pose_frame_coverage"],
         },
     }
 
