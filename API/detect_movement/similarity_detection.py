@@ -126,6 +126,7 @@ class SelectedJoint3DDetector:
     def __init__(self, fps: float = 30.0):
         self.fps = fps
         self.frames: List[Dict] = []
+        self.valid_frame_mask = np.empty(0, dtype=bool)
         self.window_scales = [0.6, 0.75, 0.9, 1.0, 1.1, 1.25, 1.4]
         self.coarse_stride = 2
         self.band_ratio = 0.15
@@ -195,19 +196,61 @@ class SelectedJoint3DDetector:
             return {"error": f"Unexpected 3D data shape: {data.shape}"}
 
         frames: List[Dict] = []
+        valid_frame_mask = ~np.isnan(data).any(axis=(1, 2))
         for frame_idx, keypoints in enumerate(data):
-            if np.isnan(keypoints).any():
-                continue
-            pose = self._normalize_pose(keypoints.astype(np.float64))
+            is_valid = bool(valid_frame_mask[frame_idx])
+            pose = (
+                self._normalize_pose(keypoints.astype(np.float64))
+                if is_valid
+                else np.zeros((17, 3), dtype=np.float64)
+            )
             frames.append({
                 "source_idx": frame_idx,
                 "timestamp": frame_idx / self.fps,
                 "pose": pose,
+                "valid": is_valid,
             })
         self.frames = frames
-        if not frames:
+        self.valid_frame_mask = valid_frame_mask
+        if not frames or not valid_frame_mask.any():
             return {"error": "No valid frames"}
-        return {"total_frames": len(frames), "duration": len(frames) / self.fps}
+        return {
+            "total_frames": len(frames),
+            "valid_frames": int(valid_frame_mask.sum()),
+            "missing_frames": int(len(valid_frame_mask) - valid_frame_mask.sum()),
+            "duration": len(frames) / self.fps,
+        }
+
+    def _range_has_valid_pose(self, start_frame: int, end_frame: int) -> bool:
+        if start_frame < 0 or end_frame < start_frame or end_frame >= len(self.valid_frame_mask):
+            return False
+        return bool(self.valid_frame_mask[start_frame:end_frame + 1].all())
+
+    def _valid_frame_runs(self) -> List[Tuple[int, int]]:
+        runs: List[Tuple[int, int]] = []
+        run_start: int | None = None
+        for frame_index, is_valid in enumerate(self.valid_frame_mask):
+            if is_valid and run_start is None:
+                run_start = frame_index
+            elif not is_valid and run_start is not None:
+                runs.append((run_start, frame_index - 1))
+                run_start = None
+        if run_start is not None:
+            runs.append((run_start, len(self.valid_frame_mask) - 1))
+        return runs
+
+    def _validate_template_pose_ranges(
+        self, user_segments: List[Tuple[float, float]]
+    ) -> str | None:
+        for template_index, (start_time, end_time) in enumerate(user_segments):
+            start_frame = max(0, int(round(start_time * self.fps)))
+            end_frame = min(len(self.frames) - 1, int(round(end_time * self.fps)))
+            if not self._range_has_valid_pose(start_frame, end_frame):
+                return (
+                    f"テンプレート区間{template_index + 1}に人物を検出できないフレームが"
+                    "含まれています。人物が連続して検出されている区間を選択してください。"
+                )
+        return None
 
     def _joint_feature_vector(self, pose: np.ndarray, joint_idx: int) -> np.ndarray:
         p1_idx, p2_idx = self.JOINT_RELATIONS[joint_idx]
@@ -262,6 +305,8 @@ class SelectedJoint3DDetector:
             if len(idxs) < 2:
                 idxs = [k for k, _ in enumerate(self.frames) if st <= (k / self.fps) <= en]
             if len(idxs) < 2:
+                continue
+            if not self._range_has_valid_pose(idxs[0], idxs[-1]):
                 continue
             templates.append({"id": i, "seq_start": idxs[0], "seq_end": idxs[-1], "data": self.frames[idxs[0]:idxs[-1] + 1]})
         return templates
@@ -602,9 +647,30 @@ class JointFusion3DDetector(JointSpecific3DDetector):
         self.w_boundary = 0.22
 
     def _extract_features_single_joint(self, frames: List[Dict], joint_idx: int) -> np.ndarray:
+        if frames is self.frames and not self.valid_frame_mask.all():
+            run_features = [
+                (
+                    run_start,
+                    run_end,
+                    self._extract_features_single_joint_contiguous(
+                        frames[run_start:run_end + 1], joint_idx
+                    ),
+                )
+                for run_start, run_end in self._valid_frame_runs()
+            ]
+            feature_count = run_features[0][2].shape[1]
+            features = np.zeros((len(frames), feature_count), dtype=np.float64)
+            for run_start, run_end, current_features in run_features:
+                features[run_start:run_end + 1] = current_features
+            return features
+        return self._extract_features_single_joint_contiguous(frames, joint_idx)
+
+    def _extract_features_single_joint_contiguous(
+        self, frames: List[Dict], joint_idx: int
+    ) -> np.ndarray:
         base = np.array([self._joint_feature_vector(fr["pose"], joint_idx) for fr in frames], dtype=np.float64)
         if len(base) < 3:
-            return base
+            return np.hstack([base, np.zeros_like(base)])
 
         vel = np.zeros_like(base)
         dt = 1.0 / self.fps
@@ -628,6 +694,8 @@ class JointFusion3DDetector(JointSpecific3DDetector):
         seg_end: int,
     ) -> Dict[str, float] | None:
         if seg_end <= seg_start:
+            return None
+        if not self._range_has_valid_pose(seg_start, seg_end):
             return None
         if len(T_raw) < 3:
             return None
@@ -848,11 +916,13 @@ class OverlapReject3DDetector(JointFusion3DDetector):
     def _boundary_score(self, X: np.ndarray, s: int, e: int) -> float:
         if e <= s:
             return 0.0
+        if not self._range_has_valid_pose(s, e):
+            return 0.0
 
         jumps = []
-        if s > 0:
+        if s > 0 and self.valid_frame_mask[s - 1]:
             jumps.append(float(np.linalg.norm(X[s] - X[s - 1])))
-        if e < len(X) - 1:
+        if e < len(X) - 1 and self.valid_frame_mask[e + 1]:
             jumps.append(float(np.linalg.norm(X[e + 1] - X[e])))
 
         jump = float(np.mean(jumps)) if jumps else 0.0
@@ -880,6 +950,8 @@ class OverlapReject3DDetector(JointFusion3DDetector):
             sims = []
             for j in positions:
                 if not (j + L - 1 < ex_s or j > ex_e):
+                    continue
+                if not self._range_has_valid_pose(j, j + L - 1):
                     continue
                 sim = 1.0 / (1.0 + dtw_cost(T, X[j:j + L], band) / max(m, L))
                 pos.append(j)
@@ -1403,6 +1475,10 @@ class MultiTemplateUnion3DDetector(OverlapReject3DDetector):
         info = self.load_pose_data(pose_file)
         if "error" in info:
             return info
+
+        template_error = self._validate_template_pose_ranges(user_segments)
+        if template_error is not None:
+            return {"error": template_error}
 
         templates = self._extract_templates(user_segments)
         if not templates:
@@ -1935,6 +2011,10 @@ class DTWPureGreedy3DDetector(MultiTemplateUnion3DDetector):
         if "error" in info:
             return info
 
+        template_error = self._validate_template_pose_ranges(user_segments)
+        if template_error is not None:
+            return {"error": template_error}
+
         templates = self._extract_templates(user_segments)
         if not templates:
             return {"error": "Template segments could not be extracted"}
@@ -2039,5 +2119,11 @@ class DTWPureGreedy3DDetector(MultiTemplateUnion3DDetector):
                 "min_len_ratio": self.min_len_ratio,
                 "max_len_ratio": self.max_len_ratio,
                 "sensitivity": self.sensitivity,
+                "pose_frame_coverage": {
+                    "total_frames": len(self.valid_frame_mask),
+                    "valid_frames": int(self.valid_frame_mask.sum()),
+                    "missing_frames": int(len(self.valid_frame_mask) - self.valid_frame_mask.sum()),
+                    "missing_frame_policy": "reject-template-and-candidate-intervals",
+                },
             },
         }
